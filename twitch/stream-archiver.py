@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import subprocess
 from datetime import datetime, timedelta
 import time
@@ -42,7 +43,7 @@ logging.getLogger().addHandler(console)
 # Generate the filename based on the current date and time
 def get_output_file():
     current_time = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    date_directory = datetime.now().strftime("%Y-%m-%d")
+    date_directory = current_time[:10]
     full_output_directory = os.path.join(output_directory, date_directory)
     if not os.path.exists(full_output_directory):
         os.makedirs(full_output_directory)
@@ -62,20 +63,29 @@ def get_streamlink_command(output_file):
 
 # Function to start recording
 def start_recording():
-    output_file = get_output_file()
-    streamlink_command = get_streamlink_command(output_file)
-    start_time = datetime.now()
     try:
+        output_file = get_output_file()
+        if os.path.lexists(output_file) or os.path.islink(os.path.dirname(output_file)):
+            logging.warning(f"Skipping occupied or linked recording path: {output_file}")
+            return None, None
+        streamlink_command = get_streamlink_command(output_file)
+        start_time = datetime.now()
         send_discord_notification(f"Recording started for {stream_url} at quality {quality}.")
         logging.info(f"Start recording: {stream_url} at quality {quality}")
-        subprocess.run(streamlink_command, check=True)
+        subprocess.run(streamlink_command, check=True, timeout=max_recording_duration.total_seconds())
         end_time = datetime.now()
         duration = end_time - start_time
         file_size = os.path.getsize(output_file)
+        if config.get("delete_old_recordings") is True and file_size > 0:
+            mark_completed(Path(output_file))
         logging.info(f"Recording saved to: {output_file}")
         send_discord_notification(f"Recording stopped. File saved to: {output_file}\nDuration: {duration}\nFile size: {file_size / (1024 * 1024):.2f} MB")
         return duration, file_size
-    except subprocess.CalledProcessError as e:
+    except subprocess.TimeoutExpired:
+        logging.info("Maximum recording duration reached.")
+        send_discord_notification("Maximum recording duration reached. Recording stopped.")
+        return None, None
+    except (subprocess.CalledProcessError, OSError) as e:
         logging.error(f"An error occurred: {e}")
         send_discord_notification(f"An error occurred while recording: {e}")
         return None, None
@@ -113,21 +123,48 @@ def check_disk_space():
         logging.warning(f"Low disk space. Only {free_gb:.2f} GB left.")
     return free_gb >= disk_space_threshold
 
-# Function to delete old recordings
+# Only completed recordings made with cleanup enabled are eligible for removal.
+def recording_id(path):
+    info = path.stat()
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+def mark_completed(path):
+    if path.is_symlink() or not path.is_file():
+        return
+    try:
+        with path.with_suffix(".mp4.completed").open("x") as marker:
+            marker.write(recording_id(path))
+    except OSError as error:
+        logging.warning(f"Recording excluded from cleanup: {error}")
+
 def delete_old_recordings(days_old=300):
-    now = time.time()
-    for root, dirs, files in os.walk(output_directory):
-        for filename in files:
-            file_path = os.path.join(root, filename)
-            if os.stat(file_path).st_mtime < now - days_old * 86400:
-                os.remove(file_path)
-                logging.info(f"Deleted old recording: {file_path}")
-                send_discord_notification(f"Deleted old recording: {file_path}")
+    if config.get("delete_old_recordings") is not True:
+        return
+    cutoff = time.time() - days_old * 86400
+    for folder in Path(output_directory).glob("????-??-??"):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for marker in folder.glob("????-??-??_??-??-??.mp4.completed"):
+            path = marker.with_suffix("")
+            if not path.name.startswith(folder.name + "_"):
+                continue
+            try:
+                if marker.is_symlink() or not marker.is_file() or path.is_symlink() or not path.is_file():
+                    continue
+                if path.stat().st_mtime >= cutoff or marker.stat().st_size > 256:
+                    continue
+                if marker.read_text() != recording_id(path):
+                    continue
+                path.unlink()
+                marker.unlink()
+                logging.info(f"Deleted old recording: {path}")
+                send_discord_notification(f"Deleted old recording: {path}")
+            except (OSError, UnicodeError) as error:
+                logging.warning(f"Skipping cleanup of {path}: {error}")
 
 # Function to check and manage recording
 def check_and_record():
-    recording = False
-    recording_start_time = None
+    was_online = False
     last_notification_time = time.time()
 
     while True:
@@ -140,29 +177,14 @@ def check_and_record():
 
         stream_online = is_stream_online()
 
-        if stream_online:
-            if not recording:
-                recording_start_time = datetime.now()
-                recording = True
-                start_recording()
-        else:
-            if recording:
-                recording = False
-                duration, file_size = start_recording()  # End the current recording
-                if duration and file_size:
-                    send_discord_notification(f"Stream is offline. Recording stopped. Duration: {duration}, File size: {file_size / (1024 * 1024):.2f} MB.")
-                    logging.info(f"Stream is offline. Recording stopped. Duration: {duration}, File size: {file_size / (1024 * 1024):.2f} MB.")
-
-        if recording and datetime.now() - recording_start_time > max_recording_duration:
-            recording = False
-            duration, file_size = start_recording()  # End the current recording
-            if duration and file_size:
-                send_discord_notification(f"Maximum recording duration reached. Recording stopped. Duration: {duration}, File size: {file_size / (1024 * 1024):.2f} MB.")
-                logging.info(f"Maximum recording duration reached. Recording stopped. Duration: {duration}, File size: {file_size / (1024 * 1024):.2f} MB.")
+        if stream_online and not was_online:
+            # Streamlink runs synchronously. An offline transition must not launch it again.
+            start_recording()
+        was_online = stream_online
 
         current_time = time.time()
         if current_time - last_notification_time >= 3600:  # Hourly status update
-            status_message = generate_status_message(stream_online, recording)
+            status_message = generate_status_message(stream_online, False)
             send_discord_notification(f"Status Update: {status_message}")
             last_notification_time = current_time
 
